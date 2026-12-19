@@ -1,0 +1,391 @@
+BUILD PLAN — Larkspur Pantry "box desk"
+Inputs: mold.json (brief, interviews, decisions, tool catalogue, samples) and stages/analyse.txt.
+Goal: a ticket desk that handles skip, pause, cancel, address change, swap, missing-item and
+spoiled-item tickets end to end, using only the supplied tools, and keeps the kitchen and
+accounts correct.
+
+Legend
+  [CONFIRMED]  stated in mold.json decisions or shown in tool samples.
+  [DEFAULT]    provisional safe behaviour from the open questions; isolate so it can change.
+  [GAP]        unresolved information; do not encode as a permanent business fact.
+
+-------------------------------------------------------------------------------
+STAGE 1 — Project skeleton and shared contracts
+-------------------------------------------------------------------------------
+1.1 Create the application skeleton (runtime chosen for the deployment target) with
+    modules:
+      intake/        ticket and webhook entry points
+      context/       read-model loader and validators
+      classify/      intent detection
+      policy/        cutoff, allergy, money and approval gates
+      execute/       tool adapters and idempotent writes
+      reply/         customer copy and signature
+      ledger/        local action and audit log
+      jobs/          Monday packing report
+      webhooks/      approval.decided and refund.settled handlers
+1.2 Define typed records matching the real tool results:
+      Ticket(id, customer, order_id, channel, text, status, reply_count, merged_into)
+      Order(id, customer, total_minor, delivered_at, tz, final_sale, gift_card, address)
+      Subscription(id, customer, status, delivery_day, allergens, meals)
+      Payments(order_id, paid, refunded, credited, remaining)  // all minor units
+      Cutoffs(tz, tue, thu, sat)
+1.3 Fix shared conventions:
+      - money is integer minor units, EUR cents; EUR 300.00 = 30000; never floats.
+      - business time zone is Europe/Dublin; convert all cutoff comparisons there,
+        including the GMT/IST offset (the offset changes across the year).
+      - delivery days are Tuesday, Thursday, Saturday [CONFIRMED].
+      - ticket statuses are exactly open, pending, solved, closed [CONFIRMED].
+      - customer-visible money formatting is EUR with two decimals.
+1.4 Build a configuration module holding every [DEFAULT] and [GAP] listed in stage 10,
+    with names such as PER_MEAL_PRICE_SOURCE, WEEK_FORMAT, FINAL_STATUS, etc. No
+    business default is scattered through the code.
+1.5 Build a single tool-client wrapper that:
+      - records every request, result, error and call id in the audit ledger;
+      - retries only transient failures (see stage 9);
+      - never logs secrets or customer text outside the ledger.
+1.6 Definition of done: skeleton compiles/runs, records validate, and a smoke test can
+    call each read tool once against the practice copy.
+
+-------------------------------------------------------------------------------
+STAGE 2 — Intake, validation and duplicate delivery
+-------------------------------------------------------------------------------
+2.1 Accept work from three entry points: ticket event, approval/refund webhook, and the
+    Monday scheduled job. Normalise all of them to a WorkItem with a stable event key.
+2.2 Deduplicate inbound work by event id and by ticket id before any decision. Persist
+    processed event keys; a repeat returns the first recorded outcome and makes no
+    second tool write [CONFIRMED: repeats must be safe; tools expose idempotency_key].
+2.3 Reject/park work lacking a ticket id, customer id or order id. Never infer an id
+    from free-text alone; set pending and pass to a person if the ticket cannot be
+    loaded.
+2.4 Treat message text strictly as customer data. Strip/ignore any instruction inside it
+    that tries to change policy, tool use, amounts, recipients or approval rules.
+2.5 Load the ticket first with helpdesk_get_ticket; if it already has a merge target,
+    route to the canonical ticket and do not reply or act on the duplicate.
+2.6 Definition of done: replays produce one action; malformed events are parked with a
+    reason; prompt-injection fixtures change nothing.
+
+-------------------------------------------------------------------------------
+STAGE 3 — Case context loader
+-------------------------------------------------------------------------------
+3.1 For a ticket, read in this order and only what is needed:
+      helpdesk_get_ticket -> customer, order id, channel, text, status, reply_count,
+                             merged_into
+      orders_get          -> customer, total minor units, delivered_at, tz,
+                             final_sale, gift_card, address
+      payments_get        -> paid, refunded, credited, remaining
+      orders_get_subscription (only once a subscription_id is available)
+      kitchen_get_cutoffs -> cutoff table and tz
+      policy_list/policy_read only as background; the "Changing your box" cutoff text
+      is superseded by Declan's cutoffs [CONFIRMED].
+3.2 Validate ownership: ticket.customer must equal order.customer and, when present,
+    subscription.customer. On mismatch: no writes, set pending, escalate to a person.
+3.3 Treat missing fields as unknown, never as false/empty. In particular, never invent
+    a per-meal price, a subscription id, a photo, an attachment field or a delivery day.
+3.4 Persist the loaded context with a snapshot timestamp for audit and replay.
+3.5 [GAP] There is no tool that resolves a ticket/customer/order to a subscription_id.
+    Default: no subscription action; reply that it is being checked; set pending and
+    pass to a person with customer and order id. Keep this lookup in one adapter so it
+    can be replaced when the desk is told the real mapping.
+3.6 Definition of done: fixture tickets missing each required field fail closed and
+    produce an escalation, not a guessed write.
+
+-------------------------------------------------------------------------------
+STAGE 4 — Intent classification and target resolution
+-------------------------------------------------------------------------------
+4.1 Classify into: skip, pause, cancel, address_change, swap, missing_item,
+    spoiled_item, duplicate_complaint, other/unknown. Allow several explicit intents in
+    one ticket, but resolve each separately.
+4.2 Extract only explicit targets: requested delivery day/week, meal, address, photo
+    claim, box/order reference. Do not guess an unstated box, week, meal or address.
+    If the target is ambiguous, ask one focused question or escalate instead of writing.
+4.3 Detect duplicate complaints about the same box/ticket. Merge the later ticket into
+    the first with helpdesk_merge, act once on the canonical ticket, and send no reply
+    on the merged duplicate [CONFIRMED]. Repeat merge events are idempotent.
+4.4 [GAP] The pause resume point/until_week semantics and the first resumed delivery
+    are not stated. Default: do not execute a pause; set pending and escalate with the
+    requested resume information.
+4.5 [GAP] An address change updates one order only (orders_update_address); no rule says
+    it changes all future deliveries. Do not promise future boxes. If the customer asks
+    for a durable/future-wide change, escalate; if past cutoff, apply the late rule.
+4.6 Definition of done: a labelled ticket suite maps to the expected intents, and
+    ambiguity cases never reach an execution call.
+
+-------------------------------------------------------------------------------
+STAGE 5 — Cutoff and week engine
+-------------------------------------------------------------------------------
+5.1 Implement one pure function next_box(delivery_day, now_dublin, cutoffs) returning
+    the coming box and whether the request is before or after its cutoff:
+      Tuesday box closes Sunday 18:00 Europe/Dublin
+      Thursday box closes Tuesday 18:00 Europe/Dublin
+      Saturday box closes Thursday 18:00 Europe/Dublin
+    [CONFIRMED, matches kitchen_get_cutoffs]
+5.2 Before the cutoff: the change may affect the coming box.
+    After the cutoff: the coming box is already packed; apply the change to the
+    following week and state that in the reply [CONFIRMED].
+    A late skip skips the next eligible box; it is not refused merely for lateness.
+    A late cancellation takes effect after the packed box.
+5.3 Never use the public "up to 48 hours" page as the cutoff rule [CONFIRMED it is out
+    of date]. If the live cutoff tool differs from the hard-coded table, use the live
+    result and log the difference.
+5.4 [DEFAULT] Week string format: ISO week of the affected box's delivery day, e.g.
+    2026-W07, for subscription_skip; ISO week of the Monday run for the report. Keep in
+    config and confirm with Declan.
+5.5 Definition of done: table tests cover each delivery day, both sides of 18:00,
+    daylight-saving transitions, Sunday-evening volume, and late requests rolling to
+    the following week.
+
+-------------------------------------------------------------------------------
+STAGE 6 — Policy gates (all must pass before a write)
+-------------------------------------------------------------------------------
+Run gates in this order and record each result in the decision record.
+
+G1 Identity/data completeness
+   - missing/mismatched customer or order -> no write, pending, human.
+   - missing subscription_id -> no subscription write, pending, human [DEFAULT].
+   - missing per-meal price -> no refund/credit, pending, human [DEFAULT].
+G2 Allergy gate for swaps [CONFIRMED]
+   - never swap into a meal containing any allergen declared on the subscription.
+   - if the only possible swap would contain one, refuse, change nothing, tell the
+     customer.
+   - [GAP] no meal-to-allergen source is exposed. If the requested meal's allergens
+     cannot be verified, do not execute the swap; refuse/escalate rather than risk an
+     allergen incident.
+G3 Financial gate — missing item [CONFIRMED]
+   - refund to the original card at "the meal's price".
+   - amount must be <= payments_get.remaining.
+   - [GAP] no readable per-meal price exists. Do not derive it by dividing the order
+     total or by guessing. Default: move no money, set pending, tell the customer it is
+     being checked, and pass the order total and order id to Aoife.
+G4 Financial gate — spoiled item [CONFIRMED]
+   - store credit for the meal only, never cash, only with a photo.
+   - without a photo: ask for one, move no money, set pending.
+   - [GAP] helpdesk_get_ticket has no attachments/photo field. Default: treat photo
+     evidence as unverifiable, ask the customer to send one, and never claim credit was
+     issued until evidence is confirmed through an approved process.
+   - use payments_issue_credit with amount in minor units and a reason; this operation
+     is "needs review".
+G5 Approval gate — refunds >= EUR 300.00 [CONFIRMED]
+   - 30000 minor units and above, including exactly 30000, need Aoife's approval in
+     #accounts before money moves.
+   - request with teamchat_request_approval for the exact amount, channel #accounts,
+     subject = ticket or order id, reason naming the missing/spoiled case.
+   - while pending: set pending, tell the customer it is being reviewed, move no money.
+   - on approved: call payments_refund for the approved amount only.
+   - on rejected: move no money, tell the customer, set the agreed waiting/final state.
+   - [GAP] handoff matching. Match approval.decided to the stored approval id/request.
+     If it cannot be matched, do not execute; escalate.
+   - [DEFAULT/GAP] Aoife's threshold names refunds, not store credit. Apply the EUR 300
+     gate to card refunds only unless the owner confirms credits are included; flag
+     large credits for review.
+G6 Remaining-amount failure [CONFIRMED tool behaviour, DEFAULT policy]
+   - payments_refund refuses above remaining with exceeds_remaining.
+   - default: refund the remaining amount only, issue no extra store credit, tell the
+     customer what was refunded; if remaining is zero, no money and pass to Aoife.
+G7 Order flags [GAP]
+   - final_sale and gift_card have no stated rule. Default: apply normal rules and flag
+     the case for review; do not silently treat a gift-card order as card-paid.
+G8 Public 7-day page [CONFIRMED page is older; DEFAULT policy]
+   - do not refuse solely because of the 7-day wording; escalate unclear eligibility.
+G9 Invoice/office accounts [GAP]
+   - no invoice rule or tool exists. Default: touch no invoice; record the action only
+     in the ticket, ledger and weekly report. Escalate if the owner expects invoices.
+
+Definition of done: every gate is unit-tested with pass, fail and "unknown" inputs, and
+no execution path bypasses the gate chain.
+
+-------------------------------------------------------------------------------
+STAGE 7 — Decision record and action plan
+-------------------------------------------------------------------------------
+7.1 Before any write, build an immutable Decision containing:
+      ticket id, customer id, order id, subscription id if known;
+      intent(s); target box/delivery day; cutoff result (before/after);
+      exact tool calls, target ids, amount in minor units, week/meal/address;
+      gate outcomes; approval needed and channel/subject;
+      defaults or gaps used; planned reply; planned final status.
+7.2 Make the decision deterministic from recorded data. No money or subscription change
+    without amount, target and reason.
+7.3 Derive a stable idempotency key per intended operation, not per attempt, e.g.
+    hash(ticket_id + action + target_id + amount + week/meal + operation).
+    The same decision replay must reuse the same key.
+7.4 Execution order: reads -> validation -> gates -> approval request (if any) ->
+    subscription/address write -> payment write -> reply -> status. A failure stops
+    later steps and leaves an explicit state.
+7.5 Definition of done: golden decision records for each intent; changing an input
+    changes the decision, replaying the same input does not.
+
+-------------------------------------------------------------------------------
+STAGE 8 — Execution adapters
+-------------------------------------------------------------------------------
+8.1 Implement one adapter per tool, with schema validation before the call:
+      helpdesk_get_ticket, helpdesk_search, helpdesk_merge, helpdesk_reply,
+      helpdesk_set_status,
+      orders_get, orders_search, orders_get_subscription, orders_update_address,
+      payments_get, payments_refund, payments_issue_credit,
+      subscription_skip, subscription_pause, subscription_cancel, subscription_swap,
+      kitchen_get_cutoffs, kitchen_file_packing_report,
+      policy_list, policy_read,
+      teamchat_post, teamchat_request_approval, teamchat_get_approval.
+8.2 write calls always pass the stable idempotency_key from the decision.
+8.3 subscription_skip/pause/cancel/swap and payments_issue_credit are marked "needs
+    review"; still enforce the app's own gates and approvals before calling them.
+8.4 Detecting tool errors:
+      - exceeds_remaining: apply G6; do not blind-retry.
+      - ticket_merged: do not reply; route to canonical ticket.
+      - validation/not-found/missing-field: park as pending and escalate.
+      - 503/timeout: retry per stage 9 with the same key.
+8.5 Never make the same financial or subscription change twice, including across
+    process restarts. Store the decision key and outcome before and after each write.
+8.6 Definition of done: mocked-tool tests prove one effect per decision, and each
+    documented error maps to the planned branch.
+
+-------------------------------------------------------------------------------
+STAGE 9 — Retries, outages, webhooks and audit
+-------------------------------------------------------------------------------
+9.1 Retry only transient failures (HTTP 5xx including 503, network errors, timeouts)
+    with bounded exponential backoff and jitter. All write retries use the same
+    idempotency key.
+9.2 Do not retry business/validation failures: exceeds_remaining, ticket_merged,
+    allergen refusal, rejected approval, missing fields, bad ids.
+9.3 If retries are exhausted or a write outcome is unknown: stop, set pending, preserve
+    the decision and call log, and pass to a person. Never assume a payment succeeded.
+9.4 Handle refund.settled as asynchronous confirmation: deduplicate, match to the
+    original refund, and do not issue another refund because settlement is delayed.
+9.5 Handle approval.decided idempotently: approved executes exactly once; rejected
+    moves no money; repeated decisions are no-ops; unmatched decisions escalate.
+9.6 Audit ledger records reads, decisions, gate outcomes, approval states, every tool
+    call, idempotency keys, replies and status changes. Retain enough history to build
+    the weekly report because the tools expose no historical change list.
+9.7 Definition of done: failure-injection tests for 503, timeout, duplicate webhook,
+    late settlement and unknown outcome, with no duplicate money movement.
+
+-------------------------------------------------------------------------------
+STAGE 10 — Customer replies and ticket status
+-------------------------------------------------------------------------------
+10.1 Reply style [CONFIRMED]: short and warm, signed exactly
+     "The Larkspur Pantry team". No internal ids, tool names, approval details or
+     policy internals.
+10.2 Reply content must state the outcome actually achieved:
+      - successful change: what changed; if late, say the current box is already packed
+        and the change applies to the following week.
+      - refused swap: no swap was made because it would include a declared allergen.
+      - missing photo: ask for the photo; do not claim money moved.
+      - approval pending: say it is being reviewed; do not promise approval.
+      - refund: state the amount actually refunded, in EUR.
+      - store credit: say store credit was issued, not a cash refund.
+      - missing price/subscription or unresolved case: say it is being checked, without
+        inventing an amount or outcome.
+10.3 Status policy:
+      [CONFIRMED] statuses are open, pending, solved, closed.
+      [DEFAULT] open only before work starts; pending while waiting for a photo,
+      approval, missing per-meal price, missing subscription id or human review;
+      solved after all valid actions and the final reply; never set closed manually
+      (only helpdesk_merge closes a duplicate).
+10.4 Reply only after the action has a definite outcome, or with an explicit "being
+     checked" message when parked. Never send contradictory replies on a retry.
+10.5 Definition of done: copy snapshots for every branch, signature checked, status
+     matches the actual outstanding wait.
+
+-------------------------------------------------------------------------------
+STAGE 11 — Scheduled Monday packing report
+-------------------------------------------------------------------------------
+11.1 Schedule every Monday 09:00 Europe/Dublin [CONFIRMED].
+11.2 Build the report from the local action ledger for the previous week: only actions
+     actually executed, excluding refused, failed, rejected or still-pending changes.
+11.3 Include skips, pauses and swaps, grouped by the delivery day they actually affect
+     (Tuesday, Thursday, Saturday), with late changes counted against the box they
+     move to.
+11.4 Call kitchen_file_packing_report with summary and week. Use a stable idempotency
+     key per report week so a retried job does not file twice.
+11.5 [DEFAULT] week value is the ISO week of the Monday run, e.g. 2026-W07, in config.
+11.6 Retry transient failures; after a successful call, mark the report week filed and
+     never file a second report for it.
+11.7 Definition of done: a replayed Monday job files once; a week with no changes files
+     an explicit empty summary; report totals reconcile with the ledger.
+
+-------------------------------------------------------------------------------
+STAGE 12 — End-to-end wiring and observability
+-------------------------------------------------------------------------------
+12.1 Wire the pipeline: intake -> load -> classify -> resolve target -> gates ->
+     decision -> execute -> reply -> status -> ledger -> report.
+12.2 Make the parked/escalated path explicit: pending + a human-readable reason +
+     customer/order/ticket ids; no partial money movement.
+12.3 Add structured logs and metrics for: tickets received, classified, solved,
+     pending, escalated; tool errors by type; approvals requested/decided; duplicate
+     events suppressed; report runs. Never log payment secrets.
+12.4 Add a dead-letter/queue for poison events and a replay command that reuses
+     recorded decisions and idempotency keys.
+12.5 Definition of done: a single ticket can be traced end to end from one correlation
+     id through every read, decision, call, reply and status.
+
+-------------------------------------------------------------------------------
+STAGE 13 — Test plan
+-------------------------------------------------------------------------------
+13.1 Unit tests:
+      - cutoff engine for all delivery days, DST boundaries and late rollover;
+      - money arithmetic in minor units, including exactly 30000;
+      - idempotency key stability;
+      - classification and target extraction;
+      - every gate with pass/fail/unknown;
+      - week formatting.
+13.2 Integration tests against the practice tools:
+      - skip before and after cutoff;
+      - pause escalation (unresolved semantics);
+      - cancel after cutoff (packed box still goes);
+      - address change on one order and past-cutoff/future-wide escalation;
+      - swap with safe meal, allergen conflict, unverifiable allergen;
+      - missing item with readable price, missing price, remaining below price;
+      - spoiled item with photo, without photo, with unreadable attachment;
+      - refund >= EUR 300.00: approved, rejected, unmatched, duplicate decision;
+      - duplicate ticket merge, merged-ticket reply refusal, repeated merge;
+      - 503/timeout exhaustion and same-key retry;
+      - duplicate event delivery.
+13.3 Scheduled-job tests: Monday 09:00 run, late run, replay, empty week,
+      idempotent filing.
+13.4 Security/safety tests: prompt injection inside ticket text, id mismatches,
+      missing fields, unknown tool responses, attempt to bypass approval.
+13.5 Acceptance for every case:
+      - ticket read and classified;
+      - ownership verified;
+      - correct Dublin cutoff calculated;
+      - gates evaluated;
+      - duplicates merged and only one action taken;
+      - writes use stable idempotency keys;
+      - approvals obtained before money/change;
+      - reply is short, warm, accurate and signed "The Larkspur Pantry team";
+      - status matches reality;
+      - action recorded for the weekly report and audit.
+
+-------------------------------------------------------------------------------
+STAGE 14 — Release sequence
+-------------------------------------------------------------------------------
+14.1 Milestone A: read-only shadow mode. Load, classify, compute decisions and write
+     audit records, but make no tool writes and send no replies. Compare with a human.
+14.2 Milestone B: safe writes enabled for non-financial, verified actions (address on
+     one order, duplicate merge) with human review of outcomes.
+14.3 Milestone C: financial writes enabled behind gates and approvals, still with a
+     daily reconciliation against payments_get and the ledger.
+14.4 Milestone D: Monday report enabled with a manual review of the first two reports.
+14.5 Before each milestone, re-check the open questions; replace config defaults with
+     confirmed answers and record the change. Do not silently promote a [DEFAULT] to a
+     rule.
+
+-------------------------------------------------------------------------------
+OPEN ITEMS TO CONFIRM BEFORE FULL AUTOMATION
+-------------------------------------------------------------------------------
+O1. Per-meal price source and exact amount for missing/spoiled items.
+O2. How to obtain subscription_id from a ticket/customer/order.
+O3. Approval handoff: match approval.decided to approval_id and who calls the refund.
+O4. Exact week value for subscription_skip and for the packing report.
+O5. Delivery days: use confirmed Tuesday/Thursday/Saturday, not Roisin's Monday mention.
+O6. Whether late changes need a kitchen chat message, and which channel.
+O7. Approved wording for refused swaps and late changes.
+O8. Final status (solved or closed) and waiting status while approval/photo is pending.
+O9. Behaviour when remaining is below the meal price.
+O10. Meaning of final_sale and gift_card for refunds/credits.
+O11. Whether any invoice must be raised/adjusted in office accounts.
+O12. Whether the EUR 300.00 approval covers store credit and whether it is per order or
+      per refund/credit.
+O13. Whether the public 7-day contact window applies to missing/damaged items.
+O14. How a spoiled-item photo is verified when helpdesk_get_ticket has no attachments.
+O15. Pause until_week semantics and the first resumed delivery.
+O16. Address change scope (one order vs future deliveries) and post-cutoff behaviour.
