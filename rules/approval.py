@@ -17,8 +17,8 @@ def is_office_customer(customer):
 
 
 def refund_needs_accounts_approval(amount_cents, kind="refund"):
-    """U14 names refunds; store credit is not a card refund (G12)."""
-    if kind != "refund":
+    """U14 names refunds; O10's safe course applies the same gate to credits."""
+    if kind not in ("refund", "credit"):
         return False
     if amount_cents is None:
         return False
@@ -42,13 +42,13 @@ def approval_requests_for(action, amount_cents=0, customer=None, ticket_id=None,
             "reason": reason or "Office order requires Tomas's approval in #office-orders.",
             "gate": policy.OFFICE_APPROVAL_RULE,
         })
-    if action == "refund" and refund_needs_accounts_approval(amount_cents, "refund"):
+    if action in ("refund", "credit") and refund_needs_accounts_approval(amount_cents, action):
         requests.append({
             "channel": policy.ACCOUNTS_CHANNEL,
             "amount": int(amount_cents),
             "subject": subject,
-            "reason": reason or "Refund of EUR 300.00 or more requires Aoife's approval in #accounts.",
-            "gate": "U14",
+            "reason": reason or "Refund or credit of EUR 300.00 or more requires Aoife's approval in #accounts.",
+            "gate": "U14" if action == "refund" else "O10",
         })
     return requests
 

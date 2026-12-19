@@ -16,8 +16,9 @@ def report_week(virtual_now=None, payload=None):
             if value:
                 return str(value).strip()
     if virtual_now:
-        # U6: last week's report.  O4: keep the ISO-week form in one place.
-        return iso_week(local_date(virtual_now) - timedelta(days=7))
+        # O4: the week passed to kitchen_file_packing_report is the ISO week of
+        # the Monday run.  U6 decides which actions the summary describes.
+        return iso_week(local_date(virtual_now))
     return None
 
 
