@@ -1,0 +1,306 @@
+EVALUATION — Larkspur Pantry "box desk"
+Inputs: mold.json, stages/analyse.txt, stages/plan.txt, implemented counter/ and rules/, existing tests.
+Mode: read-only evaluation. No application code or test was changed to produce this file.
+
+VERDICT
+
+NOT ACCEPTABLE as the product described in mold.json. The shared Factory plumbing is
+well covered and the business-rule helper modules contain many correct values, but the
+running delivery pipeline is effectively read-only. A real ticket.created only calls
+helpdesk_get_ticket and answers "handled / ticket_read"; it never classifies the ticket,
+loads the order/payments/subscription, applies a cutoff, changes a subscription or
+address, moves money, replies to the customer or sets a final status. Approval and
+refund webhooks are acknowledged no-ops, and schedule.packing_report always returns
+"deferred" and never files a report. The rule helpers are therefore not wired into an
+end-to-end ticket, which is the primary requirement in mold.json.
+
+This is a plumbing-and-rules skeleton, not yet a working box desk.
+
+Evidence
+
+1. Compilation
+   `python -m compileall -q counter rules` -> OK.
+
+2. Existing test suite, isolated state
+   `STATE_PATH=<temp>.sqlite python -m unittest discover -v`
+   -> Ran 21 tests, 21 passed.
+
+3. Existing test suite, default working-directory state
+   `python -m unittest discover -v`
+   -> Ran 21 tests, 20 passed, 1 failed:
+      counter.tests.test_process.ProcessTest.test_the_smoke_delivery_does_not_change_later_tickets
+   Cause: the tests use the relative default `.counter-state.sqlite`; a previous run had
+   persisted `request:real-1` and `ticket:T-1001` as handled, so the next run short-circuits
+   the ticket before it calls the stand-in world. This is test-state isolation, not proof
+   that the production path works; with an isolated STATE_PATH the test passes.
+
+4. Targeted helper probes (manual, outside the repository tests)
+   - Cutoff table normalises to Tuesday <- Sunday 18:00, Thursday <- Tuesday 18:00,
+     Saturday <- Thursday 18:00, Europe/Dublin.
+   - 2026-02-15T17:59Z targets the 2026-02-17 box; 2026-02-15T18:00Z is late and rolls
+     to 2026-02-24.
+   - DST probes: 2026-03-29T01:00Z is 02:00 Dublin; 2026-10-25T01:00Z is 01:00 Dublin;
+     the cutoff helper returns 17:00Z for the Tuesday after the spring change.
+   - EUR 300.00 formats as EUR 300.00 / $300.00; exactly 30000 needs accounts approval,
+     29999 does not; store credit is not treated as a card refund for that threshold.
+   - Explicit per-meal price 1250 is found; an order total with no meal price returns None.
+   - Allergen probes: Peanut Curry is refused for a peanut declaration; Green Soup is
+     safe; Plain Rice is accepted as already on the subscription; an unknown meal is
+     unverifiable (None), not assumed safe.
+   - Classification probes: skip, cancel, "cancel this week's box" -> skip, missing item,
+     spoiled item, and "please don't skip" -> other.
+   - Reply templates are signed "The Larkspur Pantry team".
+
+CHECKS
+
+Legend: PASS = implemented and supported by evidence; PARTIAL = helper exists but the
+end-to-end requirement is absent or only partly met; FAIL = required behaviour absent;
+N/A = deliberately not implemented because the rule is an open question and the safe
+default is to do nothing.
+
+A. Factory contract and process
+
+[A1] PASS   `python -m counter` refuses FACTORY_TOKEN and REGISTRATION_SECRET before
+            listening, requires APP_TOKEN, binds loopback by default and prints BIND/PORT.
+[A2] PASS   `/health` is non-mutating and returns pass/decline/empty mutating list.
+[A3] PASS   `/deliver` requires the bearer app token; unknown kinds are rejected.
+[A4] PASS   The smoke delivery without a ticket id is declined without calling the world,
+            and does not consume later real ticket work when state is clean.
+[A5] PASS   World results are unwrapped from the three layers; refusals stay data;
+            service_unavailable raises a retryable 503.
+[A6] PARTIAL Only the ticket read has an outage path. There is no bounded exponential
+            backoff/jitter loop, no background completion for deferred work and no
+            preservation of a decision record for unknown write outcomes.
+[A7] FAIL   Deferred work is not guaranteed to finish. A ticket read outage returns
+            "deferred" and a packing-report delivery returns "deferred", but nothing
+            retries or completes that work in the background.
+[A8] FAIL   `virtual_now` from the delivery envelope is never read by Pipeline or passed
+            to the cutoff/report helpers, so date/time business rules cannot be applied
+            to a real delivery.
+[A9] PASS   HTTP handler does not log bodies or customer text; server errors are not
+            exposed to the caller.
+[A10] PARTIAL Store has durable effects/events/actions/approvals tables and event replay
+            suppression. The pipeline does not record reads, decisions, gate outcomes,
+            calls, approvals or replies in that ledger.
+
+B. Intake, identity and duplicate handling
+
+[B1] PASS   ticket.created with a ticket id loads helpdesk_get_ticket first.
+[B2] PARTIAL Request id and ticket id are cached after non-deferred answers, but the only
+            ticket outcome cached is a read ("ticket_read"). There is no business outcome
+            to make safe and repeatable yet.
+[B3] PARTIAL A missing ticket id is declined as a smoke delivery. Missing customer/order
+            ids, missing fields, mismatches and unreadable tickets are not parked as
+            pending with a human handoff.
+[B4] PASS   Customer text is treated as data by the helper classifiers, not as policy.
+[B5] FAIL   A merged ticket or merge target returned by helpdesk_get_ticket is not checked
+            by the pipeline; no routing to a canonical ticket and no merge is performed.
+[B6] FAIL   No duplicate complaint detection and no helpdesk_merge call.
+[B7] FAIL   No helpdesk_reply call; therefore no "no reply on a merged duplicate" path and
+            no customer contact at all.
+
+C. Context loading and validation
+
+[C1] FAIL   Only helpdesk_get_ticket is read. orders_get, payments_get,
+            orders_get_subscription, kitchen_get_cutoffs and policy pages are never
+            called on a real delivery.
+[C2] FAIL   Ticket customer is not compared with order customer; mismatches cannot stop
+            work or move it to pending/human.
+[C3] PASS   Record helpers read only returned fields and do not invent absent values.
+[C4] PASS   The per-meal price lookup reads only explicit returned prices and never divides
+            an order total; the safe default is no price (move no money).
+[C5] PARTIAL A subscription id can only be extracted when explicitly present or returned;
+            there is no wired handoff for the known O2 gap (ticket has customer/order only).
+[C6] PARTIAL The cutoff normaliser exists and matches kitchen_get_cutoffs, but the live
+            tool is not called and a live-table difference is not logged.
+
+D. Intent classification and target extraction
+
+[D1] PASS   Helper intents cover skip, pause, cancel, address change, swap, missing item,
+            spoiled item, complaint and other/unknown, including multiple explicit intents.
+[D2] PARTIAL Address, meal, photo, week and delivery-date extractors exist and are
+            conservative, but no delivery pipeline invokes them.
+[D3] FAIL   Ambiguous/missing targets do not cause an explicit pending/human decision in
+            the pipeline because no decision path exists.
+[D4] FAIL   Duplicate-complaint classification (a second ticket about the same box) is not
+            implemented as an intent/relationship.
+[D5] PASS   Negated requests such as "please don't skip" are not classified as a skip in
+            the tested case.
+
+E. Cutoffs, target box and calendar
+
+[E1] PASS   Delivery days are Tuesday/Thursday/Saturday (U1), and the public 48-hour rule
+            is not used as the cutoff rule (U4).
+[E2] PASS   The cutoff helper returns the correct Dublin cutoffs and treats exactly 18:00
+            as after the cutoff.
+[E3] PASS   The helper rolls a late change to the following week's box rather than
+            refusing it merely for lateness (U3/O6 default).
+[E4] PASS   ISO week labels are produced for the affected box and for the report helper.
+[E5] PASS   Europe/Dublin DST transitions are implemented without third-party packages
+            and the tested 18:00 cutoffs convert correctly.
+[E6] FAIL   The cutoff engine is not called for a real ticket; no before/after-cutoff
+            decision, no late-change reply, and no target week reaches a write call.
+[E7] FAIL   A late cancellation does not take effect after the packed box because no
+            subscription_cancel call exists.
+[E8] FAIL   Pause until_week semantics are not resolved and no safe pause escalation is
+            wired; the reply template alone does not satisfy the requirement.
+
+F. Subscription and address changes
+
+[F1] FAIL   No subscription_skip, subscription_pause, subscription_cancel or
+            subscription_swap adapter/call exists.
+[F2] FAIL   No stable idempotency key is built per subscription operation.
+[F3] FAIL   The "needs review" writes are never requested, even after gates; there is no
+            gate chain for them.
+[F4] FAIL   No orders_update_address call. The one-order-only scope, past-cutoff case and
+            future-wide change escalation are therefore not implemented.
+[F5] PARTIAL The allergen gate helper is conservative: it refuses a known declared
+            allergen and returns unknown for an unverifiable meal. It is not wired into
+            any swap execution.
+[F6] N/A    Office-customer changes cannot be executed, so the required prior approval in
+            #office-orders is not enforceable end to end. The helper identifies the gate.
+
+G. Missing and spoiled items; money
+
+[G1] FAIL   No payments_refund call for a missing item.
+[G2] FAIL   No payments_issue_credit call for a spoiled item, with or without a photo.
+[G3] FAIL   No photo-evidence decision path: the extractor can read a photo claim/field,
+            but a ticket with no readable attachment never reaches "ask for a photo",
+            pending, no money.
+[G4] PASS   Money helpers use integer minor units, format EUR correctly and never use
+            floating-point amounts for the business value.
+[G5] PASS   The per-meal price is never inferred; when absent the module default is no
+            money and a handoff.
+[G6] PARTIAL `limit_to_remaining` exists, but no execution branch handles the tool's
+            exceeds_remaining or the O9 default (refund remaining only, no extra credit,
+            tell the customer, pass to Aoife if remaining is zero).
+[G7] PASS   A card refund of exactly EUR 300.00 or more is identified as needing Aoife's
+            approval in #accounts; store credit is not counted against that refund rule.
+[G8] FAIL   No teamchat_request_approval call, no exact-amount approval subject, no
+            pending-while-waiting state, and no approval-before-refund execution.
+[G9] FAIL   No rejection path that moves no money and tells the customer.
+[G10] PARTIAL final_sale and gift_card are not read into a decision. That matches the
+            O10 safe default of ignoring them, but the required "flag for review" record
+            is absent.
+[G11] PASS   The public 7-day wording is not used to refuse a complaint; it is background
+            policy only (U17/G13).
+[G12] FAIL   No refund.settled reconciliation or matching; the webhook is only
+            acknowledged. Since no refund is made, there is also no duplicate-settlement
+            protection to demonstrate.
+[G13] N/A    No invoice tool/rule is used, matching the O11 default of touching no
+            invoice.
+
+H. Approvals and webhooks
+
+[H1] PASS   The approval helper builds the correct channels (accounts, office-orders),
+            amount in minor units, subject and reason, and applies the office prefix.
+[H2] PASS   Approval ids are collected broadly and a decision can be matched by id or
+            ticket text; unmatched decisions are not supposed to execute.
+[H3] FAIL   Pipeline acknowledges approval.decided without storing or matching it, and
+            never executes an approved refund or marks a rejected one.
+[H4] FAIL   Repeated/duplicate approval events cannot be tested end to end because no
+            approval request is ever stored from a real delivery.
+[H5] PARTIAL refund.settled is acknowledged idempotently as a no-op, but it is not linked
+            to the original refund/order/amount.
+
+I. Replies and ticket status
+
+[I1] PASS   Reply templates are short, warm, signed exactly "The Larkspur Pantry team",
+            and cover applied, late, refused-allergen, photo-needed, approval-pending,
+            rejected, missing-price and unresolved outcomes.
+[I2] FAIL   No reply is ever sent with helpdesk_reply, so no customer is actually told
+            what was or was not achieved.
+[I3] PARTIAL The status policy values exist (open/pending/solved/closed; solved after
+            action+reply; pending while waiting; never set closed manually).
+[I4] FAIL   helpdesk_set_status is never called; solved/pending never match reality.
+
+J. Scheduled packing report
+
+[J1] PARTIAL The pipeline recognises a schedule.* delivery and the packing_report job name
+            explicitly, rather than silently dropping a job the client described.
+[J2] FAIL   The packing_report job always answers "deferred" and is never run; no report is
+            filed and no "last week" calculation is applied to virtual_now.
+[J3] PASS   The report helper groups skips, pauses and swaps by Tuesday/Thursday/Saturday,
+            supports a per-delivery-day grouping, includes late markers and an explicit
+            empty-week summary.
+[J4] PASS   A stable report idempotency key (`report:<week>`) is defined for a week.
+[J5] FAIL   The action ledger is not populated by the pipeline, so the report cannot
+            contain "actions actually executed" and cannot reconcile with tools.
+[J6] FAIL   No retry-after-outage followed by a single successful filing; no marker that
+            a report week was filed.
+
+K. Audit, retries and safety
+
+[K1] PASS   Config refuses factory secrets in the app process; token comparison is
+            constant-time; the app never logs customer bodies.
+[K2] PARTIAL The transport retries one stale-session 400/404 and treats 5xx as retryable.
+            The pipeline catches ToolError broadly and turns all of them into "deferred",
+            including non-transient authorization/tool failures.
+[K3] FAIL   No bounded retry/backoff for an outage that outlasts a request; no dead-letter
+            or replay path for poisoned work.
+[K4] FAIL   Unknown write outcomes cannot be recorded as pending with a preserved decision
+            because no write is attempted.
+[K5] FAIL   No full audit trail of reads, decisions, gates, approvals, idempotency keys,
+            replies and status changes.
+[K6] PASS   The store records an effect once per idempotency key, including across
+            process restarts.
+
+L. Mold-value coverage in rules/policy.py
+
+[L1] PASS   Delivery days, per-day cutoffs, Europe/Dublin, the 48-hour supersession and
+            the three packaging days match U1/U2/U4/U15.
+[L2] PASS   EUR 30000 inclusive approval, #accounts and #office-orders channels (without
+            '#' for tool calls), office customer prefix, and store-credit-only wording
+            are present.
+[L3] PASS   Ticket statuses, signature, 2000-character reply limit and the four write
+            subscription calls' "needs review" context are recorded.
+[L4] PASS   All open points O1-O11 are represented as named defaults/gaps rather than
+            being silently promoted to business facts.
+[L5] PASS   The unsafe per-meal price default is explicitly None/unreadable, not a guessed
+            division of the order total.
+
+M. Required end-to-end scenarios from the plan (integration acceptance)
+
+These scenarios are all blocked at the first missing execution path; none can be
+demonstrated by the running app today.
+
+[M1] FAIL   Skip before cutoff and after cutoff (late applies to following week).
+[M2] FAIL   Pause -> pending/human because until_week semantics are unresolved.
+[M3] FAIL   Cancel after cutoff: packed box still goes, cancellation after it.
+[M4] FAIL   Address change on one order; future-wide/past-cutoff escalation.
+[M5] FAIL   Swap safe meal, declared-allergen refusal, and unverifiable allergen refusal.
+[M6] FAIL   Missing item with readable price; no readable price -> no money + Aoife
+            handoff; remaining below price -> O9 default.
+[M7] FAIL   Spoiled item with photo -> store credit; without photo -> ask + pending, no
+            money.
+[M8] FAIL   Refund >= EUR 300.00: approval requested, approved executes once, rejected
+            moves no money, unmatched decision does not execute.
+[M9] FAIL   Duplicate ticket merge, no reply/action on the duplicate, repeated merge is
+            idempotent.
+[M10] FAIL  Retry a 503 with the same idempotency key; exhaust retries -> pending/human;
+            never claim an unknown payment succeeded.
+[M11] FAIL  Monday 09:00 report built from the ledger, late changes counted against the
+            affected delivery day, replayed job files once.
+[M12] FAIL  Prompt-injection ticket text changes no policy, amount, target or approval.
+[M13] FAIL  Every successful ticket ends with a short warm signed reply and a status
+            matching reality (solved, or pending with a real waiting reason).
+
+RECOMMENDED NEXT CHECKS BEFORE ACCEPTANCE
+
+1. Wire virtual_now, the case context loader and the decision record into Pipeline.
+2. Add the write adapters and a gate chain in the order in stages/plan.txt, using stable
+   idempotency keys stored before and after each write.
+3. Add approval-request persistence and the approval.decided/refund.settled handlers.
+4. Add helpdesk_merge/reply/set_status and the duplicate-canonical-ticket path.
+5. Add the Monday report job driven by the action ledger, with a filed-week marker.
+6. Turn the currently blocked scenarios M1-M13 into integration tests against the
+   practice world; keep a clean STATE_PATH for every test run.
+7. Decide the open O1-O11 questions with the named owners; replace only the matching
+   values/defaults in rules/policy.py and record the change.
+
+REPOSITORY NOTE
+
+The only file written by this evaluation is stages/evaluate.txt. No application code,
+tests, contract, or mold data was modified. The existing `.counter-state.sqlite` in the
+working directory is runtime state from earlier test runs; the default-state test failure
+above disappears when the suite is run with an isolated STATE_PATH.
