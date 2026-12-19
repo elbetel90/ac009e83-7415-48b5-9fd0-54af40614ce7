@@ -4,6 +4,18 @@ The comments name the mold.json decision/answer each value comes from.  When onl
 a value changes, this is the file to edit.
 """
 
+from .timeutil import parse_datetime, to_utc
+
+# ---------------------------------------------------------------------------
+# Change order C2: tickets opened at/after this instant use the new values.
+# Tickets opened before it keep the earlier values, including later approvals.
+# ---------------------------------------------------------------------------
+RULES_VERSION_PREVIOUS = "previous"
+RULES_VERSION_CURRENT = "current"
+CHANGE_ORDER_ID = "C2"
+CHANGE_ORDER_CHANGED_AT = "2026-03-10T13:00:00Z"
+CHANGED_CUTOFF_DAYS = ("thursday",)
+
 # ---------------------------------------------------------------------------
 # Money
 # ---------------------------------------------------------------------------
@@ -13,6 +25,13 @@ APPROVAL_THRESHOLD_CENTS = 30000                  # U14: EUR 300.00 or more
 APPROVAL_THRESHOLD_MINOR = APPROVAL_THRESHOLD_CENTS
 APPROVAL_THRESHOLD_CENTS_INCLUSIVE = True         # U14: exactly EUR 300.00 included
 APPROVAL_THRESHOLD_EUR = 300.00
+# C2: missing-item refunds over EUR 20.00 need Aoife's approval; exactly EUR 20.00
+# does not, and the old EUR 300.00 inclusive rule applied before the change order.
+MISSING_REFUND_APPROVAL_THRESHOLD_CENTS = 2000
+MISSING_REFUND_APPROVAL_THRESHOLD_EUR = 20.00
+MISSING_REFUND_APPROVAL_STRICTLY_OVER = True
+PREVIOUS_SPOILED_REMEDY = "credit"
+CURRENT_SPOILED_REMEDY = "refund"
 
 # U12: missing items are refunded to the card at the meal's price.
 # U13: spoiled items get store credit for the meal, only with a photo.
@@ -38,9 +57,15 @@ DELIVERY_DAY_NUMBERS = {"tuesday": 1, "thursday": 3, "saturday": 5}
 DELIVERY_DAY_TITLES = {"tuesday": "Tuesday", "thursday": "Thursday", "saturday": "Saturday"}
 # U2 / U15: Tuesday closes Sunday 18:00, Thursday closes Tuesday 18:00,
 # Saturday closes Thursday 18:00, all Europe/Dublin.
-CUTOFFS = {
+# C2 moves Thursday's cutoff to Tuesday 12:00 for tickets opened after changed_at.
+PREVIOUS_CUTOFFS = {
     "tuesday": {"day": "sunday", "hour": 18, "minute": 0, "text": "sun 18:00"},
     "thursday": {"day": "tuesday", "hour": 18, "minute": 0, "text": "tue 18:00"},
+    "saturday": {"day": "thursday", "hour": 18, "minute": 0, "text": "thu 18:00"},
+}
+CUTOFFS = {
+    "tuesday": {"day": "sunday", "hour": 18, "minute": 0, "text": "sun 18:00"},
+    "thursday": {"day": "tuesday", "hour": 12, "minute": 0, "text": "tue 12:00"},
     "saturday": {"day": "thursday", "hour": 18, "minute": 0, "text": "thu 18:00"},
 }
 CUTOFF_HOUR = 18
@@ -80,6 +105,40 @@ DEFAULT_DEADLINE_SECONDS = 60
 RETRY_BUDGET_FRACTION = 0.5
 PACKING_REPORT_JOB = "packing_report"
 PACKING_REPORT_TOOL = "kitchen_file_packing_report"
+
+# ---------------------------------------------------------------------------
+# Effective values by ticket age (C2)
+# ---------------------------------------------------------------------------
+def rules_version(opened_at=None, virtual_now=None):
+    """Use the new values for a ticket opened at/after C2's changed_at."""
+    moment = opened_at if opened_at not in (None, "") else virtual_now
+    if moment in (None, ""):
+        return RULES_VERSION_CURRENT
+    opened = parse_datetime(moment)
+    changed = parse_datetime(CHANGE_ORDER_CHANGED_AT)
+    if opened is None or changed is None:
+        return RULES_VERSION_CURRENT
+    return (RULES_VERSION_CURRENT if to_utc(opened) >= to_utc(changed)
+            else RULES_VERSION_PREVIOUS)
+
+
+def apply_cutoff_version(cutoffs, version=None):
+    """Overlay only the cutoffs C2 changed, preserving live values elsewhere."""
+    version = version or RULES_VERSION_CURRENT
+    base = {day: dict(rule) for day, rule in (cutoffs or CUTOFFS).items()}
+    source = PREVIOUS_CUTOFFS if version == RULES_VERSION_PREVIOUS else CUTOFFS
+    for day in CHANGED_CUTOFF_DAYS:
+        if day in source:
+            base[day] = dict(source[day])
+    return base
+
+
+def spoiled_remedy(version=None):
+    version = version or RULES_VERSION_CURRENT
+    if version == RULES_VERSION_PREVIOUS:
+        return PREVIOUS_SPOILED_REMEDY
+    return CURRENT_SPOILED_REMEDY
+
 
 # ---------------------------------------------------------------------------
 # The client's rule text, keyed by the ids used in mold.json.
@@ -131,6 +190,9 @@ RULES = {
     "U24": ("There is no tool that finds a subscription from a customer or order: "
             "orders_search looks up a customer's orders, helpdesk_search returns ticket ids "
             "for an order or customer id, and subscription lookups need a subscription_id."),
+    "C2": ("Change order: missing-item refunds over EUR 20.00 need Aoife's approval "
+           "in #accounts; spoiled items with a photo are refunded to the card instead "
+           "of credited; Thursday's packing cutoff moves to Tuesday 12:00."),
     "O1": ("Open: no readable per-meal price. Until answered: move no money; set the ticket "
            "pending and pass it to Aoife with the order total."),
     "O2": ("Open: no way to resolve a ticket to a subscription_id. Until answered: act on no "
@@ -180,6 +242,7 @@ RULE_LABELS = {
     "U22": "ticket statuses and merge",
     "U23": "store credit only",
     "U24": "no subscription lookup",
+    "C2": "change order C2",
     "O1": "missing per-meal price handoff",
     "O2": "missing subscription-id handoff",
     "O3": "approval handoff",

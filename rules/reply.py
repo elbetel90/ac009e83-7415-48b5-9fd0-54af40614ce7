@@ -85,9 +85,15 @@ def missing_price_pending():
                 "and will come back to you shortly.")
 
 
-def spoiled_need_photo():
+def spoiled_need_photo(refund=False):
+    outcome = "a refund to your card" if refund else "store credit"
     return sign("We're sorry your meal wasn't right. Please send us a photo of it and "
-                "we'll arrange store credit for the meal. No money has been moved yet.")
+                "we'll arrange %s for the meal. No money has been moved yet." % outcome)
+
+
+def spoiled_refunded(amount_cents):
+    return sign("We're sorry your meal wasn't right. We've refunded %s to your card for "
+                "the meal." % _amount(amount_cents))
 
 
 def credit_issued(amount_cents):

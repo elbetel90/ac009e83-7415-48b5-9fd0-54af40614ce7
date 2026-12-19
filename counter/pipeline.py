@@ -235,11 +235,12 @@ class Pipeline(object):
             return None
         return records.subscription_view(result)
 
-    def _read_cutoffs(self, background=False):
+    def _read_cutoffs(self, background=False, version=None):
         result = self._call("kitchen_get_cutoffs", {}, background=background)
         if isinstance(result, dict) and result.get("refused"):
-            return policy.CUTOFFS, policy.TIME_ZONE
-        return cutoffs.normalize_cutoffs(result)
+            return policy.apply_cutoff_version(None, version), policy.TIME_ZONE
+        table, tz = cutoffs.normalize_cutoffs(result)
+        return policy.apply_cutoff_version(table, version), tz
 
     def _find_duplicate(self, ticket, order_id, customer, intents, background=False):
         """Find the earlier complaint about the same box, if one exists."""
@@ -346,8 +347,12 @@ class Pipeline(object):
         customer = ticket.get("customer") or payload.get("customer")
         text = ticket.get("text") or payload.get("text") or ""
         intents = classify.classify_ticket(ticket, payload)
+        opened_at = (ticket.get("opened_at") or payload.get("opened_at")
+                     or payload.get("created_at"))
+        version = policy.rules_version(opened_at, virtual_now)
+        ticket["rules_version"] = version
         order = self._read_order(order_id, background=background)
-        cutoffs_table, tz = self._read_cutoffs(background=background)
+        cutoffs_table, tz = self._read_cutoffs(background=background, version=version)
 
         # Identity: a ticket must not act on another customer's order.
         if order and customer and order.get("customer") and str(order.get("customer")) != str(customer):
@@ -472,10 +477,11 @@ class Pipeline(object):
 
     def _office_gate(self, ticket_id, customer, action, amount_cents, subject,
                      planned_calls, reply_text, rules_used, background=False,
-                     pending_reply=None):
+                     pending_reply=None, version=None, case=None):
         requests = approval.approval_requests_for(
             action, amount_cents=amount_cents, customer=customer,
-            ticket_id=ticket_id, subject=subject, reason=self._approval_reason(action))
+            ticket_id=ticket_id, subject=subject, reason=self._approval_reason(action),
+            version=version, case=case)
         if action == "credit" and amount_cents is not None and amount_cents >= policy.APPROVAL_THRESHOLD_CENTS:
             requests.append({
                 "channel": policy.ACCOUNTS_CHANNEL,
@@ -769,6 +775,7 @@ class Pipeline(object):
 
     def _handle_missing(self, ticket_id, ticket, payload, order, customer, text,
                         background=False):
+        version = ticket.get("rules_version") or policy.RULES_VERSION_CURRENT
         price = money.find_per_meal_price(order=order, payload=payload,
                                           ticket=ticket.get("raw"),
                                           requested_meal=None)
@@ -807,15 +814,20 @@ class Pipeline(object):
         }]
 
         # U14 refunds >= EUR 300; office answer covers any office refund/change.
+        rules_used = ["U12", "U14", "O3", "O9"]
+        if version == policy.RULES_VERSION_CURRENT:
+            rules_used.insert(1, policy.CHANGE_ORDER_ID)
         requests = approval.approval_requests_for(
             "refund", amount_cents=amount, customer=customer,
-            ticket_id=ticket_id, order_id=order_id, reason=reason)
+            ticket_id=ticket_id, order_id=order_id, reason=reason,
+            version=version, case="missing_refund")
         remaining_only = remaining is not None and amount < price
         body = reply.missing_refunded(amount, remaining_only=remaining_only)
         if requests:
             return self._office_gate(ticket_id, customer, "refund", amount, ticket_id,
-                                     planned, body, ["U12", "U14", "O3", "O9"],
-                                     background)
+                                     planned, body, rules_used,
+                                     background, version=version,
+                                     case="missing_refund")
 
         result = self._run_planned(planned, ticket_id)
         if isinstance(result, dict) and result.get("refused"):
@@ -856,14 +868,19 @@ class Pipeline(object):
 
     def _handle_spoiled(self, ticket_id, ticket, payload, order, customer, text,
                         background=False):
+        version = ticket.get("rules_version") or policy.RULES_VERSION_CURRENT
+        remedy = policy.spoiled_remedy(version)
         photo = classify.extract_photo(text)
         if photo is not True:
             photo = classify.extract_photo_from_fields(ticket.get("raw") or payload)
         if photo is not True:
-            summary = ("ticket %s: spoiled item; rule U13 store credit only with a photo; "
-                       "no photo evidence, so no credit and no money; status pending" % ticket_id)
-            return self._pending_outcome(ticket_id, "spoiled", summary,
-                                         reply.spoiled_need_photo(), background)
+            outcome = "refund to the card" if remedy == "refund" else "store credit"
+            summary = ("ticket %s: spoiled item; rule U13 %s only with a photo; "
+                       "no photo evidence, so no money moved; status pending" %
+                       (ticket_id, outcome))
+            return self._pending_outcome(
+                ticket_id, "spoiled", summary,
+                reply.spoiled_need_photo(refund=(remedy == "refund")), background)
 
         price = money.find_per_meal_price(order=order, payload=payload,
                                           ticket=ticket.get("raw"),
@@ -871,7 +888,7 @@ class Pipeline(object):
         order_id = ticket.get("order_id") or payload.get("order_id")
         if price is None:
             summary = ("ticket %s: spoiled item with photo; rule U13/O1 no readable "
-                       "per-meal price, so no credit and no money; order %s total %s; "
+                       "per-meal price, so no money moved; order %s total %s; "
                        "status pending; handoff to Aoife" %
                        (ticket_id, order_id or "",
                         _money(order.get("total") if order else None)))
@@ -879,10 +896,42 @@ class Pipeline(object):
                                          reply.missing_price_pending(), background)
         if not order_id:
             summary = ("ticket %s: spoiled item; rule U13 meal price %s but no order id, "
-                       "so no credit and no money; status pending; handoff" %
+                       "so no money moved; status pending; handoff" %
                        (ticket_id, _money(price)))
             return self._pending_outcome(ticket_id, "spoiled", summary,
                                          reply.missing_price_pending(), background)
+
+        if remedy == "refund":
+            # C2: with a photo, a spoiled item is refunded to the card, not credited.
+            reason = "Spoiled item refund at the meal's price (C2/U13)."
+            key = "ticket:%s:refund" % ticket_id
+            planned = [{
+                "name": "payments_refund", "key": key,
+                "args": {"amount": int(price), "idempotency_key": key,
+                         "order_id": str(order_id), "reason": reason},
+                "action": "refund", "amount_cents": int(price),
+                "data": {"order_id": str(order_id), "reason": reason},
+            }]
+            requests = approval.approval_requests_for(
+                "refund", amount_cents=price, customer=customer,
+                ticket_id=ticket_id, order_id=order_id, reason=reason,
+                version=version, case="spoiled_refund")
+            body = reply.spoiled_refunded(price)
+            if requests:
+                return self._office_gate(
+                    ticket_id, customer, "refund", price, ticket_id, planned, body,
+                    ["U13", "U14", policy.CHANGE_ORDER_ID, "O3"], background,
+                    version=version, case="spoiled_refund")
+            result = self._run_planned(planned, ticket_id)
+            if isinstance(result, dict) and result.get("refused"):
+                summary = ("ticket %s: spoiled item; rule C2/U13 refund refused (%s); "
+                           "no money moved; status pending; handoff" %
+                           (ticket_id, result.get("error")))
+                return self._pending_outcome(ticket_id, "spoiled", summary,
+                                             reply.handoff("your refund"), background)
+            summary = ("ticket %s: spoiled item; rule C2/U13 refund to card; amount %s "
+                       "refunded; status solved" % (ticket_id, _money(price)))
+            return {"outcome": "solved", "summary": summary, "reply": body}
 
         reason = "Spoiled item store credit at the meal's price (U13)."
         key = "ticket:%s:credit" % ticket_id
@@ -895,7 +944,8 @@ class Pipeline(object):
         }]
         requests = approval.approval_requests_for(
             "credit", amount_cents=price, customer=customer,
-            ticket_id=ticket_id, order_id=order_id, reason=reason)
+            ticket_id=ticket_id, order_id=order_id, reason=reason,
+            version=version)
         if price >= policy.APPROVAL_THRESHOLD_CENTS:
             requests.append({
                 "channel": policy.ACCOUNTS_CHANNEL,
@@ -908,7 +958,7 @@ class Pipeline(object):
         if requests:
             return self._office_gate(ticket_id, customer, "credit", price, ticket_id,
                                      planned, body, ["U13", "U14", "O3", "O10"],
-                                     background)
+                                     background, version=version)
         result = self._run_planned(planned, ticket_id)
         if isinstance(result, dict) and result.get("refused"):
             summary = ("ticket %s: spoiled item; rule U13 store credit refused (%s); "

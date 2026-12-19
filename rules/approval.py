@@ -16,13 +16,25 @@ def is_office_customer(customer):
     return bool(customer) and str(customer).startswith(policy.OFFICE_CUSTOMER_PREFIX)
 
 
-def refund_needs_accounts_approval(amount_cents, kind="refund"):
-    """U14 names refunds; O10's safe course applies the same gate to credits."""
+def refund_needs_accounts_approval(amount_cents, kind="refund", version=None,
+                                   case=None):
+    """U14 names refunds; O10's safe course applies the same gate to credits.
+
+    C2 applies a lower, strict "over EUR 20.00" gate to missing-item refunds
+    after changed_at; tickets from before it keep the earlier inclusive EUR 300.
+    """
     if kind not in ("refund", "credit"):
         return False
     if amount_cents is None:
         return False
-    return int(amount_cents) >= policy.APPROVAL_THRESHOLD_CENTS
+    version = version or policy.RULES_VERSION_CURRENT
+    amount_cents = int(amount_cents)
+    if (case == "missing_refund" and version == policy.RULES_VERSION_CURRENT
+            and kind == "refund"):
+        if policy.MISSING_REFUND_APPROVAL_STRICTLY_OVER:
+            return amount_cents > policy.MISSING_REFUND_APPROVAL_THRESHOLD_CENTS
+        return amount_cents >= policy.MISSING_REFUND_APPROVAL_THRESHOLD_CENTS
+    return amount_cents >= policy.APPROVAL_THRESHOLD_CENTS
 
 
 def change_needs_office_approval(customer, action=None):
@@ -30,7 +42,8 @@ def change_needs_office_approval(customer, action=None):
 
 
 def approval_requests_for(action, amount_cents=0, customer=None, ticket_id=None,
-                          order_id=None, reason="", subject=None):
+                          order_id=None, reason="", subject=None, version=None,
+                          case=None):
     """Return the approval requests that must be satisfied before an action."""
     requests = []
     subject = subject or ticket_id or order_id or ""
@@ -42,13 +55,19 @@ def approval_requests_for(action, amount_cents=0, customer=None, ticket_id=None,
             "reason": reason or "Office order requires Tomas's approval in #office-orders.",
             "gate": policy.OFFICE_APPROVAL_RULE,
         })
-    if action in ("refund", "credit") and refund_needs_accounts_approval(amount_cents, action):
+    if action in ("refund", "credit") and refund_needs_accounts_approval(
+            amount_cents, action, version=version, case=case):
+        missing_c2 = (case == "missing_refund"
+                      and (version or policy.RULES_VERSION_CURRENT) == policy.RULES_VERSION_CURRENT)
         requests.append({
             "channel": policy.ACCOUNTS_CHANNEL,
             "amount": int(amount_cents),
             "subject": subject,
-            "reason": reason or "Refund or credit of EUR 300.00 or more requires Aoife's approval in #accounts.",
-            "gate": "U14" if action == "refund" else "O10",
+            "reason": reason or (
+                "Missing-item refund over EUR 20.00 requires Aoife's approval in #accounts (C2)."
+                if missing_c2 else
+                "Refund or credit of EUR 300.00 or more requires Aoife's approval in #accounts."),
+            "gate": "C2" if missing_c2 else ("U14" if action == "refund" else "O10"),
         })
     return requests
 

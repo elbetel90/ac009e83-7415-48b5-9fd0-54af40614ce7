@@ -81,6 +81,10 @@ def as_text(value):
     return str(value)
 
 
+_OPENED_KEYS = ("opened_at", "created_at", "created", "opened", "submitted_at",
+                "received_at", "timestamp")
+
+
 def ticket_view(result):
     """Normalise helpdesk_get_ticket: top-level text is the customer's message."""
     source = nested(result, "ticket", "data", "result")
@@ -88,6 +92,9 @@ def ticket_view(result):
         source = {}
     top_text = result.get("text") if isinstance(result, dict) else None
     nested_text = first(source, ("text", "message", "body", "description"), "")
+    opened_at = first(source, _OPENED_KEYS)
+    if opened_at in (None, "") and isinstance(result, dict):
+        opened_at = first(result, _OPENED_KEYS)
     merged = first(source, ("merged_into", "merged_into_ticket_id", "merge_target",
                             "merged_into_id", "canonical_ticket_id"))
     if isinstance(merged, dict):
@@ -102,6 +109,7 @@ def ticket_view(result):
         "status": first(source, ("status", "state")),
         "reply_count": first(source, ("reply_count", "replies", "replyCount")),
         "merged_into": merged,
+        "opened_at": opened_at,
     }
 
 
