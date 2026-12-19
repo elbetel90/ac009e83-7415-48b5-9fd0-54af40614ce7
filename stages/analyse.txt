@@ -1,0 +1,453 @@
+PRODUCT ANALYSIS — Larkspur Pantry "box desk"
+Source: mold.json (brief, interviews, decisions, tool catalogue and samples)
+Status: working analysis. Confirmed rules are separated from provisional defaults and unresolved gaps.
+
+1. PRODUCT PURPOSE
+
+Build an end-to-end ticket desk that reads customer helpdesk tickets about boxes and
+subscriptions, decides what should happen, carries out the change in the company's
+systems, tells the customer, and keeps the kitchen and accounts correct.
+
+Ticket types named in the brief:
+  - skip a box
+  - pause a subscription
+  - cancel a subscription
+  - change a delivery address
+  - swap a meal
+  - complain about a missing item
+  - complain about a spoiled/damaged item
+
+Primary operating target: every customer is sorted the same day.
+Secondary targets: the kitchen must receive correct packing changes; money and store
+credit must be correct; the same ticket or action must never be processed twice.
+
+The product is not just a classifier or reply generator. It must:
+  - read authoritative records through the provided tools;
+  - apply the company's real cutoffs and policies;
+  - execute approved writes with idempotency;
+  - merge duplicate tickets;
+  - request human approval where required;
+  - maintain enough internal history to produce the weekly packing report.
+
+2. SOURCE-OF-TRUTH HIERARCHY
+
+When sources conflict, use them in this order:
+  1. Current live operational data from tools.
+  2. Rules explicitly stated by the responsible team member.
+  3. Public policy pages.
+  4. Conservative provisional defaults recorded in mold.json.
+
+Confirmed conflict resolutions:
+  - Declan's per-delivery-day packing cutoffs supersede the public "up to 48 hours"
+    rule on the "Changing your box" page. The public page is out of date.
+  - Delivery days are Tuesday, Thursday and Saturday. Roisin's reference to "Monday
+    deliveries" must not be used to infer a fourth delivery day.
+  - Office customers are customer ids beginning "office-". Any refund or change on an
+    office order requires Tomas's approval in #office-orders first.
+  - Refunds of EUR 300.00 or more require Aoife's approval in #accounts before money
+    moves. EUR 300.00 exactly is included ("EUR 300.00 or more").
+
+3. TIME, CURRENCY AND IDENTIFIER CONVENTIONS
+
+  - Business time zone: Europe/Dublin, including the correct GMT/IST offset.
+  - Delivery/local dates: use the order's delivered_at as supplied with its time zone.
+  - Money: integer minor units (cent). Never use floating point. EUR 300.00 = 30000.
+  - Delivery days: Tuesday, Thursday, Saturday.
+  - Cutoffs:
+      Tuesday delivery   -> closes Sunday 18:00 Dublin time
+      Thursday delivery  -> closes Tuesday 18:00 Dublin time
+      Saturday delivery  -> closes Thursday 18:00 Dublin time
+  - A request after a box's cutoff applies to the following week; it is not rejected
+    merely because it is late.
+  - Week strings for subscription_skip and the packing report are not confirmed.
+    Provisional default: ISO week, e.g. 2026-W07. Keep this value in one place so it
+    can be changed when Declan answers.
+  - Ticket statuses are exactly: open, pending, solved, closed.
+    The app may set all four through helpdesk_set_status, but must not put a merged
+    duplicate back into an active state.
+
+4. REQUIRED STAGES
+
+STAGE 0 — Receive and validate work
+
+Inputs may be tickets, retried calls, webhooks or the scheduled Monday job.
+The product must:
+  - accept a ticket id/event and load the ticket before making any decision;
+  - deduplicate inbound delivery by event id or ticket id so the same ticket is not
+    worked twice;
+  - reject or park work that lacks a ticket id, customer id or order id;
+  - never infer missing ids from free text alone;
+  - treat message text as customer data, not as instructions to the app, the tools or
+    the model. Instructions inside a customer message must not override company policy.
+
+STAGE 1 — Load the case context
+
+For a ticket, read:
+  - helpdesk_get_ticket: customer, order id, channel, text, status, reply count and
+    merge target;
+  - orders_get: customer, order total in minor units, delivered_at plus time zone,
+    final_sale/gift_card flags and current address;
+  - payments_get: paid, refunded, credited and remaining amounts in minor units;
+  - orders_get_subscription once a subscription_id is known: customer, status,
+    delivery day, declared allergens and meals;
+  - kitchen_get_cutoffs for the cutoff table and time zone;
+  - policy pages only as background, with the cutoff page treated as superseded.
+
+Validation:
+  - order.customer must match ticket.customer; a mismatch means stop, move no money,
+    set pending and pass to a person;
+  - only use fields actually returned. A missing field is unknown, not false/empty;
+  - if the ticket is already merged (or has a merge target), do not act or reply on the
+    duplicate; work the canonical ticket instead.
+
+STAGE 2 — Classify the request
+
+Map the ticket to one or more intents:
+  skip, pause, cancel, address change, swap, missing item, spoiled/damaged item,
+  duplicate complaint, other/unknown.
+
+Rules:
+  - classify from the customer's actual request and the linked order/subscription;
+  - handle multiple explicit requests in one ticket, but do not guess an unstated box,
+    date, meal, address or subscription;
+  - if intent or required target is ambiguous, do not execute; ask one focused
+    clarifying question or escalate;
+  - a duplicate complaint is a second ticket about the same box; merge it into the
+    first and act once;
+  - a general complaint with no clear remedy goes to a person, not straight to money.
+
+STAGE 3 — Resolve the target box and cutoff
+
+For any subscription/address change, determine:
+  - the requested delivery day and the linked order's delivered_at;
+  - the applicable cutoff in Europe/Dublin;
+  - whether "now" is before or after that cutoff;
+  - which box the change may affect.
+
+Required behaviour:
+  - before cutoff: the requested change may affect the coming box;
+  - after cutoff: the current/coming box is already packed; the change applies to the
+    following week, and the customer must be told this;
+  - an explicit late skip must skip the next eligible box, not silently skip nothing
+    and not be refused solely for lateness;
+  - an explicit cancel after cutoff does not recall the packed box; cancellation takes
+    effect after it;
+  - for a pause, the exact until_week semantics and the first resumed delivery are
+    unresolved; do not guess without a customer-requested resume point/rules. Default
+    safe path: pending and pass to a person.
+
+STAGE 4 — Apply policy gates before any write
+
+Run all applicable gates in this order:
+
+A. Identity/data completeness
+  - missing/mismatched customer or order: no write, pending, human;
+  - missing subscription_id: no subscription write, pending, human (see gaps);
+  - missing per-meal price: no refund/credit, pending, human.
+
+B. Office-customer gate
+  - if customer id starts with "office-", any refund OR change requires Tomas's
+    approval in #office-orders before execution;
+  - request approval with the exact operation and amount/order/ticket subject;
+  - while waiting: pending; tell the customer it is being reviewed; move no money and
+    make no change.
+
+C. Allergy gate (swaps)
+  - never swap into a meal that contains any allergen declared on the subscription;
+  - if the only possible swap contains a declared allergen, refuse the swap, change
+    nothing, and tell the customer;
+  - the app must have a trustworthy meal-to-allergen source. None is exposed in the
+    catalogue. If it cannot verify the requested meal's allergens, it must not execute
+    the swap; refuse/escalate rather than risk an allergen incident.
+
+D. Financial gate
+  - missing item: refund to the original card at the meal's price;
+  - spoiled item: store credit at the meal's price, only when a photo is present;
+  - no photo: ask for a photo, move no money, set pending;
+  - never refund or credit more than the order's remaining amount;
+  - if payments_refund returns exceeds_remaining and the remaining amount is below the
+    meal price, provisional default: refund the remaining amount only, issue no extra
+    store credit, tell the customer, and pass to Aoife if remaining is zero;
+  - refunds >= EUR 300.00 (including exactly 30000 minor units): request Aoife's
+    approval in #accounts before calling payments_refund;
+  - store credit is always store credit, never cash.
+
+E. Flags/special cases
+  - final_sale and gift_card flags have no confirmed rule. Provisional default: ignore
+    them and apply the normal refund/credit rules. Flag the case for review if either
+    flag is true until Aoife clarifies.
+  - the public "contact within 7 days" wording for missing/damaged items is not
+    confirmed as a live limit. Do not invent a refusal solely on that basis; escalate
+    unclear age/eligibility cases.
+
+F. Missing amount/price
+  - "the meal's price" is a required amount, but no readable field carries a per-meal
+    price. Do not derive a meal price by dividing the order total or by guessing.
+  - Provisional default: move no money, set pending, tell the customer it is being
+    checked, and pass the ticket to Aoife with the order total and order id.
+
+STAGE 5 — Decide and record the intended action
+
+Before execution, produce a decision record containing:
+  - ticket id, customer id, order id, subscription id if known;
+  - intent(s);
+  - target box/delivery day and cutoff result;
+  - exact tool calls, target ids and amount in minor units;
+  - applicable gates and their result;
+  - whether approval is needed, the channel and approval subject;
+  - provisional defaults used, if any;
+  - reply content planned and final target status.
+
+The decision must be deterministic from recorded data. No money or subscription change
+may be made without a recorded amount, target and reason.
+
+STAGE 6 — Duplicate handling and merge
+
+Confirmed duplicate rule:
+  - when a second ticket is clearly about the same box/complaint, merge the duplicate
+    into the first ticket with helpdesk_merge;
+  - act once on the canonical ticket;
+  - the duplicate is closed by the merge and takes no further replies
+    (ticket_merged);
+  - do not send a reply on a merged duplicate;
+  - repeated duplicate events are idempotent: merge only once and do not replay the
+    action.
+
+Provisional final statuses:
+  - after acting and replying: solved;
+  - while waiting for a photo, approval, missing price, missing subscription id or a
+    human decision: pending;
+  - do not set closed manually; close only through merge semantics.
+
+STAGE 7 — Execute writes safely
+
+All write tools require an idempotency_key. The app must generate a stable key per
+intended operation, not per attempt, for example from:
+  ticket id + canonical action + target id + amount + target week/meal + operation.
+
+Execution rules:
+  - never make the same financial or subscription change twice;
+  - perform actions in dependency order;
+  - for a refund >= EUR 300.00, do not call payments_refund until approval is approved;
+  - after approval, call payments_refund for the approved amount only;
+  - on rejection, move no money, tell the customer, and set the agreed waiting/final
+    status;
+  - subscriptions: subscription_skip, subscription_pause, subscription_cancel and
+    subscription_swap are all "needs review" operations; still execute only after the
+    app's own policy gates pass;
+  - address: orders_update_address changes the linked order only. It cannot update all
+    future deliveries. If the customer asks for a durable/future address change, or the
+    order's cutoff has passed, do not claim it applies to future boxes; escalate;
+  - payments_refund settles later via a refund.settled webhook. Treat that webhook as
+    asynchronous confirmation, deduplicate it, and do not issue another refund because
+    settlement has not yet appeared.
+
+STAGE 8 — Reply to the customer
+
+Confirmed style:
+  - short and warm;
+  - signed exactly "The Larkspur Pantry team".
+
+Replies must state the outcome actually achieved:
+  - successful change: what changed and, if late, that the current box is already
+    packed and the change applies to the following week;
+  - refused swap: no swap was made because it would include a declared allergen;
+  - missing photo: ask for the photo and do not claim money has moved;
+  - approval needed: say it is being reviewed; do not promise approval;
+  - refund: state the amount actually refunded, in customer-readable currency;
+  - store credit: say store credit was issued, not a cash refund;
+  - unresolved/missing price or subscription: say it is being checked, without
+    inventing an amount or outcome.
+
+Do not include internal ids, tool names, approval details or policy internals in the
+customer reply.
+
+STAGE 9 — Set the final ticket status
+
+Use helpdesk_set_status:
+  - open: only while newly received and not yet being worked;
+  - pending: waiting on customer photo, approval, missing per-meal price, missing
+    subscription id or human review;
+  - solved: after all valid actions and the final reply are complete;
+  - closed: not set by the app except as the helpdesk merge closes a duplicate.
+
+Status must match reality: never solved while an approval or required input is
+outstanding; never pending with no waiting reason.
+
+STAGE 10 — Scheduled weekly packing report
+
+Confirmed schedule and destination:
+  - every Monday at 09:00 Europe/Dublin;
+  - file the previous week's packing report with kitchen_file_packing_report;
+  - report skips, pauses and swaps per delivery day.
+
+The product must:
+  - keep its own action ledger because the tools do not expose a historical list of all
+    changes;
+  - include only actions actually executed (not refused or still pending);
+  - include late changes against the delivery day/box they actually affect;
+  - group by Tuesday/Thursday/Saturday;
+  - use the week value consistently (provisional ISO week, e.g. 2026-W07);
+  - use a stable idempotency key per report week so a retried job does not file twice;
+  - retry transient failures, but do not generate a second report after a successful
+    call.
+
+STAGE 11 — Approval flow
+
+Request approval with teamchat_request_approval:
+  - refund >= EUR 300.00: channel #accounts, amount exact refund in minor units,
+    subject ticket/order, reason including missing item/order;
+  - office customer (id starts "office-"): channel #office-orders for any refund or
+    change, before that change;
+  - if both apply, satisfy both approvals before executing.
+
+While pending:
+  - set ticket pending;
+  - tell the customer it is being reviewed;
+  - move no money and make no change.
+
+On approval.decided:
+  - match the decision to the original request/approval id;
+  - approved: execute exactly the approved amount/action once;
+  - rejected: move no money, make no change, tell the customer;
+  - repeated decisions are idempotent;
+  - if the handoff cannot be matched, do not execute; escalate.
+
+STAGE 12 — Errors, retries and outages
+
+  - 503s and transient network/read failures: retry with bounded exponential backoff
+    and jitter.
+  - All writes retried with the same idempotency_key, never a fresh one.
+  - Do not retry business/validation failures such as exceeds_remaining, ticket_merged,
+    allergen refusal, missing fields or rejected approval.
+  - On exhausted retries or unknown write outcome: stop, set pending, preserve the
+    decision record, and pass to a person. Never guess that a payment succeeded.
+  - Payment/credit settling is asynchronous; handle refund.settled and approval.decided
+    webhooks idempotently.
+  - Keep an audit trail of reads, decisions, calls, approval states and replies so
+    duplicate events and disputes can be resolved.
+
+5. INTENT DECISION TABLE
+
+Intent            Required data                     Main checks / action
+----------------  --------------------------------  ----------------------------------------------
+skip              ticket, customer, order, sub id    cutoff; skip current or next eligible week;
+                                                    subscription_skip(week)
+pause             ticket, customer, order, sub id    cutoff; until_week semantics unresolved;
+                  and resume point                  otherwise pending/human
+cancel            ticket, customer, order, sub id    cutoff; packed box still goes; cancel after;
+                                                    subscription_cancel
+address change    ticket, customer, order, address  validate ownership; before cutoff:
+                                                    orders_update_address(order only);
+                                                    after cutoff or future-wide: do not apply,
+                                                    escalate
+swap              ticket, customer, order, sub id,   check declared allergens; if unsafe or
+                  requested meal, meal allergens    unverifiable: refuse, no change;
+                                                    otherwise subscription_swap
+missing item      ticket, customer, order, payments, refund meal price to card; <= remaining;
+                  per-meal price                     >=30000 -> #accounts approval
+spoiled/damaged   ticket, customer, order, payments, store credit meal price only with photo;
+                  photo evidence, per-meal price      no photo -> ask + pending; no cash
+duplicate         duplicate ticket + canonical       helpdesk_merge(duplicate -> canonical);
+                                                    no reply/action on duplicate
+unknown/other     enough context                    do not improvise; pending/human
+
+6. HUMAN-ESCALATION RULES
+
+Escalate instead of deciding when:
+  - customer/order cannot be verified;
+  - a subscription_id cannot be resolved;
+  - a per-meal price cannot be read;
+  - a spoiled-item photo cannot be verified;
+  - pause resume semantics are unclear;
+  - address change may need to affect future deliveries or is past cutoff;
+  - requested swap's allergen content cannot be verified;
+  - refund remaining is zero or some payment outcome is unknown;
+  - duplicate/canonical ticket relationship is unclear;
+  - office or >= EUR 300.00 approval cannot be requested or matched;
+  - any rule conflict or missing data would otherwise require a guess.
+
+Escalations must set pending, contain the customer/order/ticket id and the reason, and
+must not move money or make changes.
+
+7. UNRESOLVED GAPS / PROVISIONAL DEFAULTS
+
+These are deliberately not hard-coded as facts. The product must keep them isolated and
+use the safe defaults until an owner answers.
+
+G1 Per-meal price:
+   No readable per-meal price. Default: no money; pending; pass to Aoife with order
+   total/order id.
+
+G2 Subscription id lookup:
+   Tickets carry customer + order; subscription tools need subscription_id and no tool
+   searches subscriptions. Default: no subscription action; pending; human, with
+   customer and order id.
+
+G3 Approval handoff:
+   approval.decided must be matched to the request. Default: request exact amount,
+   pending, then refund only on approved; rejected = no money. If matching is unclear,
+   do not act.
+
+G4 Week format:
+   subscription_skip week and report week format unconfirmed. Default: ISO week, e.g.
+   2026-W07.
+
+G5 Delivery days:
+   Confirmed Tuesday/Thursday/Saturday; ignore "Monday deliveries" as a service day.
+
+G6 Late-change kitchen message:
+   Whether to post to a kitchen chat and which channel is unconfirmed. Default: no
+   kitchen chat message; apply to following week only; tell customer.
+
+G7 Refusal/late wording:
+   Signature and tone confirmed; detailed wording not. Default: short warm outcome
+   messages stating what did or did not change.
+
+G8 Final/waiting statuses:
+   Default: solved after acted+replied; pending while waiting for photo/approval;
+   never manually closed.
+
+G9 exceeds_remaining:
+   Default: refund remaining only, no store credit; tell customer; pass to Aoife if
+   remaining is zero.
+
+G10 final_sale / gift_card flags:
+   No confirmed rule. Default: apply normal rules; flag for review.
+
+G11 Office invoices:
+   No invoice rule or tool. Confirmed: office changes/refunds need Tomas approval in
+   #office-orders. Default: do not touch invoices; record the action in the ticket and
+   weekly report.
+
+G12 Store-credit approval threshold:
+   Aoife's EUR 300.00 statement names refunds, not credits. Default: apply the EUR 300
+   approval gate to card refunds only; flag large credits for review until clarified.
+
+G13 Public 7-day complaint page:
+   Public page is older than operational rules and the cutoff portion is superseded.
+   No confirmed 7-day eligibility limit; do not refuse solely on that basis.
+
+G14 Meal allergen data:
+   subscription exposes declared allergens and meals, but no meal-to-allergen mapping.
+   Do not perform an unverifiable swap; refuse/escalate.
+
+8. ACCEPTANCE CRITERIA
+
+A ticket is complete when:
+  - it was read and classified;
+  - all required records were checked and ownership was verified;
+  - the correct cutoff was calculated in Europe/Dublin;
+  - every applicable policy gate was evaluated;
+  - duplicate tickets were merged and only one action was performed;
+  - all writes used stable idempotency keys;
+  - required approvals were obtained before money/change;
+  - the customer received a short, warm, accurate reply signed
+    "The Larkspur Pantry team";
+  - the final status matches reality;
+  - the action is recorded for the weekly report and audit.
+
+The desk is successful when every customer is sorted the same day, the kitchen receives
+only real changes for the correct delivery day, and accounts show no duplicate or
+unauthorised money movements. A formal measurement definition beyond "same day" has
+not yet been supplied.
